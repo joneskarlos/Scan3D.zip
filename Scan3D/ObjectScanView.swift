@@ -108,6 +108,7 @@ struct ObjectScanView: View {
                 case .requestError(_, let error):
                     throw error
                 case .processingComplete:
+                    saveDetails(folder)
                     finished = true
                     dismiss()
                     return
@@ -121,6 +122,24 @@ struct ObjectScanView: View {
             progress = nil
             errorText = "Falha na reconstrução: \(error.localizedDescription)"
         }
+    }
+
+    /// Miniatura e número de fotos para a lista.
+    private func saveDetails(_ scan: URL) {
+        let images = scan.appendingPathComponent("fotos", isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(at: images, includingPropertiesForKeys: nil)) ?? []
+        let photos = files.filter { ["heic", "jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if let first = photos.first, let image = UIImage(contentsOfFile: first.path) {
+            ScanStore.saveThumbnail(image, in: scan)
+        }
+        var info = ScanStore.info(scan)
+        info.images = photos.count
+        if let mesh = MeshData(sceneAt: scan.appendingPathComponent("modelo.usdz")) {
+            info.vertices = mesh.vertices.count
+            info.faces = mesh.faces.count
+        }
+        ScanStore.save(info, in: scan)
     }
 
     private func cancel() {
