@@ -10,11 +10,12 @@ final class ViewerModel: @unchecked Sendable {
     init?(folder: URL) {
         let cloudFile = folder.appendingPathComponent("nuvem.ply")
         let meshFile = folder.appendingPathComponent("modelo.ply")
+        let detailed = MeshData(plyAt: ScanStore.visualFile(folder))
         if let data = MeshData(plyAt: cloudFile), !data.vertices.isEmpty {
             scene = ViewerModel.build(data)
             cloud = data.vertices
             summary = "\(data.vertices.count) pontos"
-        } else if let data = MeshData(plyAt: meshFile), !data.faces.isEmpty {
+        } else if let data = detailed ?? MeshData(plyAt: meshFile), !data.faces.isEmpty {
             scene = ViewerModel.build(data)
             summary = "\(data.vertices.count) vértices  \(data.faces.count) faces"
         } else {
@@ -33,10 +34,15 @@ final class ViewerModel: @unchecked Sendable {
         var sources = [SCNGeometrySource(vertices: positions)]
         var colors: [Float] = []
         colors.reserveCapacity(mesh.colors.count * 3)
+        // O SceneKit espera cor linear; sem esta conversão a imagem sai lavada.
+        let linear: [Float] = (0..<256).map { value in
+            let c = Float(value) / 255
+            return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
         for c in mesh.colors {
-            colors.append(Float(c.x) / 255)
-            colors.append(Float(c.y) / 255)
-            colors.append(Float(c.z) / 255)
+            colors.append(linear[Int(c.x)])
+            colors.append(linear[Int(c.y)])
+            colors.append(linear[Int(c.z)])
         }
         sources.append(SCNGeometrySource(
             data: colors.withUnsafeBufferPointer { Data(buffer: $0) },
@@ -47,7 +53,7 @@ final class ViewerModel: @unchecked Sendable {
         if mesh.faces.isEmpty {
             let indices = (0..<Int32(mesh.vertices.count)).map { $0 }
             element = SCNGeometryElement(indices: indices, primitiveType: .point)
-            element.pointSize = 0.01
+            element.pointSize = mesh.vertices.count > 400_000 ? 0.007 : 0.012
             element.minimumPointScreenSpaceRadius = 1.5
             element.maximumPointScreenSpaceRadius = 6
         } else {
@@ -75,6 +81,8 @@ struct ModelView: UIViewRepresentable {
     let model: ViewerModel
     let measuring: Bool
     @Binding var points: [SIMD3<Float>]
+    var labels: [String: SIMD3<Float>] = [:]        // pontos de ligação, com o nome ao lado
+    var onMark: ((SIMD3<Float>) -> Void)? = nil     // preenchido durante a marcação
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -83,7 +91,8 @@ struct ModelView: UIViewRepresentable {
         view.scene = model.scene
         view.allowsCameraControl = true
         view.autoenablesDefaultLighting = true
-        view.backgroundColor = UIColor.secondarySystemBackground
+        view.backgroundColor = UIColor(white: 0.12, alpha: 1)
+        view.antialiasingMode = .multisampling4X
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:)))
         view.addGestureRecognizer(tap)
         return view
@@ -101,9 +110,13 @@ struct ModelView: UIViewRepresentable {
         init(_ parent: ModelView) { self.parent = parent }
 
         @objc func tap(_ gesture: UITapGestureRecognizer) {
-            guard parent.measuring, let view = gesture.view as? SCNView else { return }
+            guard parent.measuring || parent.onMark != nil, let view = gesture.view as? SCNView else { return }
             let location = gesture.location(in: view)
             guard let hit = pick(location, in: view) else { return }
+            if let onMark = parent.onMark {
+                onMark(hit)
+                return
+            }
             if parent.points.count >= 2 { parent.points = [] }
             parent.points.append(hit)
         }
@@ -154,6 +167,28 @@ struct ModelView: UIViewRepresentable {
                 node.simdPosition = p
                 node.renderingOrder = 100
                 marks.addChildNode(node)
+            }
+            for (name, p) in parent.labels {
+                let sphere = SCNSphere(radius: radius)
+                sphere.firstMaterial = paint()
+                let dot = SCNNode(geometry: sphere)
+                dot.name = "marca"
+                dot.simdPosition = p
+                dot.renderingOrder = 100
+                marks.addChildNode(dot)
+
+                let text = SCNText(string: name, extrusionDepth: 0)
+                text.font = UIFont.boldSystemFont(ofSize: 10)
+                text.flatness = 0.3
+                text.firstMaterial = paint()
+                let label = SCNNode(geometry: text)
+                label.name = "marca"
+                let scale = size * 0.004
+                label.simdScale = SIMD3<Float>(scale, scale, scale)
+                label.simdPosition = p + SIMD3<Float>(0, Float(radius) * 1.5, 0)
+                label.constraints = [SCNBillboardConstraint()]
+                label.renderingOrder = 100
+                marks.addChildNode(label)
             }
             if parent.points.count == 2 {
                 let line = SCNGeometry(

@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var mode: ScanMode?
     @State private var search = ""
     @State private var showSettings = false
+    @State private var joining = false
     @State private var renaming: URL?
     @State private var newName = ""
     @State private var revision = 0
@@ -52,6 +53,7 @@ struct ContentView: View {
             .navigationTitle("Scan 3D")
             .searchable(text: $search, prompt: "Buscar")
             .toolbar {
+                Button("Juntar") { joining = true }
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }
             }
             .safeAreaInset(edge: .bottom) { scanButton }
@@ -65,6 +67,7 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $joining, onDismiss: reload) { JoinView() }
             .alert("Nome do escaneamento", isPresented: Binding(
                 get: { renaming != nil },
                 set: { if !$0 { renaming = nil } })) {
@@ -153,13 +156,24 @@ struct ScanRow: View {
                 }
                 Text(String(folder.lastPathComponent.suffix(19))).font(.caption).foregroundStyle(.secondary)
                 Text(details(info)).font(.caption).foregroundStyle(.secondary)
-                Text(ScanStore.kind(folder).uppercased())
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                HStack(spacing: 6) {
+                    tag(ScanStore.kind(folder).uppercased())
+                    if let parts = info.parts { tag("\(parts) PARTES") }
+                    if let names = info.targets?.keys.sorted(), !names.isEmpty {
+                        tag("PONTOS " + names.joined(separator: " "))
+                    }
+                }
             }
         }
+    }
+
+    private func tag(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.accentColor.opacity(0.15), in: Capsule())
     }
 
     @ViewBuilder private var thumbnail: some View {

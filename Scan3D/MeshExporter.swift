@@ -97,6 +97,53 @@ struct MeshData {
         colors = []
     }
 
+    /// Divide cada triângulo em 4, sem mudar a forma, até ter detalhe suficiente para a cor.
+    func subdivided(maxFaces: Int, edge target: Float) -> MeshData {
+        var out = self
+        while !out.faces.isEmpty && out.faces.count * 4 <= maxFaces && out.meanEdge() > target {
+            var middle: [SIMD2<Int32>: Int32] = [:]
+            middle.reserveCapacity(out.faces.count * 3 / 2)
+            var faces: [SIMD3<Int32>] = []
+            faces.reserveCapacity(out.faces.count * 4)
+            func half(_ a: Int32, _ b: Int32) -> Int32 {
+                let key = SIMD2<Int32>(min(a, b), max(a, b))
+                if let found = middle[key] { return found }
+                let next = Int32(out.vertices.count)
+                out.vertices.append((out.vertices[Int(a)] + out.vertices[Int(b)]) * 0.5)
+                middle[key] = next
+                return next
+            }
+            for f in out.faces {
+                let ab = half(f.x, f.y), bc = half(f.y, f.z), ca = half(f.z, f.x)
+                faces.append(SIMD3<Int32>(f.x, ab, ca))
+                faces.append(SIMD3<Int32>(ab, f.y, bc))
+                faces.append(SIMD3<Int32>(ca, bc, f.z))
+                faces.append(SIMD3<Int32>(ab, bc, ca))
+            }
+            out.faces = faces
+        }
+        out.colors = []
+        return out
+    }
+
+    private func meanEdge() -> Float {
+        var sum: Float = 0
+        for f in faces { sum += simd_distance(vertices[Int(f.x)], vertices[Int(f.y)]) }
+        return sum / Float(max(1, faces.count))
+    }
+
+    func normals() -> [SIMD3<Float>] {
+        var out = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, 0), count: vertices.count)
+        for f in faces {
+            let a = vertices[Int(f.x)]
+            let n = simd_cross(vertices[Int(f.y)] - a, vertices[Int(f.z)] - a)
+            out[Int(f.x)] += n
+            out[Int(f.y)] += n
+            out[Int(f.z)] += n
+        }
+        return out.map { $0 / max(simd_length($0), 1e-12) }
+    }
+
     // MARK: - PLY (binário, com cor)
 
     func ply() -> Data {
@@ -227,15 +274,44 @@ struct MeshData {
         return Data(text.utf8)
     }
 
-    /// Nuvem em texto: X Y Z R G B (milímetros, Z para cima).
-    func xyz() -> Data {
-        var text = ""
+    /// Nuvem em texto: X Y Z R G B, Z para cima. Em milímetros ou em metros (ReCap).
+    func xyz(meters: Bool = false) -> Data {
+        var out: [UInt8] = []
+        out.reserveCapacity(vertices.count * 40)
+
+        func append(_ number: Int) {
+            out.append(contentsOf: String(number).utf8)
+        }
+        // Sempre em décimos de milímetro, sem notação científica (que alguns programas não leem).
+        func append(coordinate mm: Float) {
+            let tenths = Int((mm * 10).rounded())
+            if tenths < 0 { out.append(45) }
+            let value = abs(tenths)
+            let base = meters ? 10_000 : 10
+            append(value / base)
+            out.append(46)
+            var digit = base / 10
+            while digit > 0 {
+                out.append(UInt8(48 + (value / digit) % 10))
+                digit /= 10
+            }
+        }
+
         for i in 0..<vertices.count {
             let p = cad(Int32(i))
             let c = colors.isEmpty ? SIMD3<UInt8>(180, 180, 180) : colors[i]
-            text += "\(p.x) \(p.y) \(p.z) \(c.x) \(c.y) \(c.z)\n"
+            for value in [p.x, p.y, p.z] {
+                append(coordinate: value)
+                out.append(32)
+            }
+            append(Int(c.x))
+            out.append(32)
+            append(Int(c.y))
+            out.append(32)
+            append(Int(c.z))
+            out.append(10)
         }
-        return Data(text.utf8)
+        return Data(out)
     }
 
     // MARK: - Leitura de USDZ / OBJ (para converter o modo Objeto)

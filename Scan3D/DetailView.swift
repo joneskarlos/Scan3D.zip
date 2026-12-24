@@ -10,6 +10,10 @@ struct DetailView: View {
     @State private var points: [SIMD3<Float>] = []
     @State private var files: [URL] = []
     @State private var converting = false
+    @State private var continuing = false
+    @State private var marking = false
+    @State private var marks: [String: SIMD3<Float>] = [:]
+    @State private var number = 1
 
     init(folder: URL) {
         self.folder = folder
@@ -24,7 +28,8 @@ struct DetailView: View {
         VStack(spacing: 8) {
             ZStack(alignment: .top) {
                 if let model {
-                    ModelView(model: model, measuring: measuring, points: $points)
+                    ModelView(model: model, measuring: measuring, points: $points,
+                              labels: marks, onMark: marking ? { (p: SIMD3<Float>) in mark(p) } : nil)
                 } else if loading {
                     ProgressView("Abrindo…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -32,6 +37,64 @@ struct DetailView: View {
                 }
                 overlay
             }
+            if marking {
+                markingBar
+            } else {
+                actions
+            }
+        }
+        .navigationTitle(ScanStore.title(folder))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if model != nil && canJoin {
+                Button(marking ? "Pronto" : "Marcar") {
+                    marking.toggle()
+                    measuring = false
+                    points = []
+                }
+            }
+            if ScanStore.hasMap(folder) && !marking {
+                Button("Continuar") { continuing = true }
+            }
+        }
+        .fullScreenCover(isPresented: $continuing) {
+            MeshScanView(pointMode: ScanStore.kind(folder) == "Nuvem", previous: folder)
+        }
+        .task { await load() }
+    }
+
+    private var canJoin: Bool { ["Ambiente", "Nuvem"].contains(ScanStore.kind(folder)) }
+
+    /// Pontos de ligação: o mesmo lugar físico recebe o mesmo número em cada parte.
+    private var markingBar: some View {
+        HStack {
+            Stepper("Ponto P\(number)", value: $number, in: 1...30).font(.headline)
+            Button("Apagar P\(number)", role: .destructive) {
+                marks["P\(number)"] = nil
+                saveMarks()
+            }
+            .buttonStyle(.bordered)
+            .disabled(marks["P\(number)"] == nil)
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+    }
+
+    private func mark(_ point: SIMD3<Float>) {
+        marks["P\(number)"] = point
+        saveMarks()
+        if number < 30 { number += 1 }
+    }
+
+    private func saveMarks() {
+        var info = ScanStore.info(folder)
+        var all = info.targetPoints.filter { !ScanInfo.isManual($0.key) }
+        all.merge(marks) { _, new in new }
+        info.set(targets: all)
+        ScanStore.save(info, in: folder)
+    }
+
+    private var actions: some View {
             HStack {
                 Button(measuring ? "Parar medição" : "Medir") {
                     measuring.toggle()
@@ -49,24 +112,28 @@ struct DetailView: View {
                 .buttonStyle(.bordered)
 
                 Menu(converting ? "Gerando…" : "Converter") {
-                    Button("DXF (mm)") { convert("dxf") }
-                    Button("STL (mm)") { convert("stl") }
-                    Button("OBJ (m)") { convert("obj") }
+                    if ScanStore.kind(folder) != "Nuvem" {
+                        Button("DXF (mm)") { convert("dxf") }
+                        Button("STL (mm)") { convert("stl") }
+                        Button("OBJ (m)") { convert("obj") }
+                    }
+                    Button("XYZ para ReCap (m)") { convert("recap") }
                 }
                 .buttonStyle(.bordered)
-                .disabled(converting || ScanStore.kind(folder) == "Nuvem")
+                .disabled(converting)
             }
             .padding(.bottom, 8)
-        }
-        .navigationTitle(ScanStore.title(folder))
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
     }
 
     @ViewBuilder private var overlay: some View {
         VStack(spacing: 6) {
             if let model {
-                Text(model.summary).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(model.summary).font(.caption.monospaced()).foregroundStyle(.white.opacity(0.7))
+            }
+            if marking {
+                Text("Toque no lugar do ponto P\(number)")
+                    .padding(8)
+                    .background(.regularMaterial, in: Capsule())
             }
             if let distance {
                 Text(distance)
@@ -86,6 +153,8 @@ struct DetailView: View {
 
     private func load() async {
         files = ScanStore.models(in: folder)
+        marks = ScanStore.info(folder).targetPoints.filter { ScanInfo.isManual($0.key) }
+        number = (1...30).first { marks["P\($0)"] == nil } ?? 1
         let target = folder
         let loaded = await Task.detached { ViewerModel(folder: target) }.value
         model = loaded
@@ -110,6 +179,7 @@ enum Converter {
     static func convert(_ folder: URL, to format: String) {
         let files = ScanStore.models(in: folder)
         var mesh = MeshData(plyAt: folder.appendingPathComponent("modelo.ply"))
+            ?? MeshData(plyAt: folder.appendingPathComponent("nuvem.ply"))
         if mesh == nil, let source = files.first(where: { $0.pathExtension.lowercased() == "usdz" })
             ?? files.first(where: { $0.pathExtension.lowercased() == "obj" }) {
             mesh = MeshData(sceneAt: source)
@@ -119,6 +189,7 @@ enum Converter {
         let data: Data
         switch format {
         case "dxf": name = "modelo_mm.dxf"; data = mesh.dxf()
+        case "recap": name = "nuvem_recap_m.xyz"; data = mesh.xyz(meters: true)
         case "stl": name = "modelo_mm.stl"; data = mesh.stl()
         default: name = "modelo.obj"; data = mesh.obj()
         }

@@ -6,6 +6,20 @@ struct ScanInfo: Codable {
     var vertices: Int?
     var faces: Int?
     var images: Int?
+    var group: String?               // escaneamentos com o mesmo grupo têm as mesmas coordenadas
+    var targets: [String: [Float]]?  // alvos e pontos marcados: nome -> posição em metros
+    var parts: Int?                  // preenchido quando é o resultado de uma junção
+
+    var targetPoints: [String: SIMD3<Float>] {
+        (targets ?? [:]).compactMapValues { $0.count == 3 ? SIMD3<Float>($0[0], $0[1], $0[2]) : nil }
+    }
+
+    /// "P1", "P2"… marcados com o dedo; as letras dos alvos impressos não têm número.
+    static func isManual(_ name: String) -> Bool { name.hasPrefix("P") && Int(name.dropFirst()) != nil }
+
+    mutating func set(targets points: [String: SIMD3<Float>]) {
+        targets = points.isEmpty ? nil : points.mapValues { [$0.x, $0.y, $0.z] }
+    }
 }
 
 /// Cada escaneamento é uma pasta dentro de Documentos.
@@ -35,7 +49,7 @@ enum ScanStore {
         let items = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: nil)) ?? []
         return items
-            .filter { ["obj", "stl", "usdz", "ply", "dxf", "xyz"].contains($0.pathExtension.lowercased()) }
+            .filter { ["obj", "stl", "usdz", "ply", "dxf", "xyz", "txt"].contains($0.pathExtension.lowercased()) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
@@ -61,6 +75,16 @@ enum ScanStore {
         if let name = info(folder).name, !name.isEmpty { return name }
         return folder.lastPathComponent
     }
+
+    /// Malha dividida em triângulos menores, com cor nítida.
+    static func visualFile(_ folder: URL) -> URL { folder.appendingPathComponent("visual_cor.ply") }
+
+    /// Mapa do local, usado para continuar o escaneamento depois.
+    static func mapFile(_ folder: URL) -> URL { folder.appendingPathComponent("local.mapa") }
+    static func hasMap(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: mapFile(folder).path) }
+
+    /// Última vista do escaneamento, para achar o ponto onde continuar.
+    static func lastViewFile(_ folder: URL) -> URL { folder.appendingPathComponent("fim.jpg") }
 
     static func kind(_ folder: URL) -> String {
         String(folder.lastPathComponent.split(separator: " ").first ?? "Scan")
