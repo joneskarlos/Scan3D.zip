@@ -1,0 +1,33 @@
+name: Gerar IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar sem assinatura
+        run: |
+          set -o pipefail
+          xcodebuild -project Scan3D.xcodeproj -target Scan3D \
+            -configuration Release -sdk iphoneos \
+            SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO build | tee build.log
+
+      - name: Empacotar IPA
+        run: |
+          mkdir Payload
+          cp -R build/Release-iphoneos/Scan3D.app Payload/
+          zip -qr Scan3D.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Scan3D-ipa
+          path: Scan3D.ipa
+
+      - name: Mostrar erros
+        if: failure()
+        run: grep -E "error:" build.log || tail -50 build.log
