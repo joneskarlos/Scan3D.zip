@@ -214,10 +214,12 @@ struct MeshData {
 
     // MARK: - Exportações
 
-    /// OBJ em metros, Y para cima, com cor por vértice quando houver.
-    func obj() -> Data {
+    /// OBJ com cor por vértice quando houver. Normal: metros, Y para cima.
+    /// Navisworks: centímetros, Z para cima, porque ele lê OBJ em centímetros e não gira o eixo.
+    func obj(navisworks: Bool = false) -> Data {
         var text = ""
-        for (i, v) in vertices.enumerated() {
+        for (i, original) in vertices.enumerated() {
+            let v = navisworks ? cad(Int32(i)) / 10 : original
             if colors.isEmpty {
                 text += "v \(v.x) \(v.y) \(v.z)\n"
             } else {

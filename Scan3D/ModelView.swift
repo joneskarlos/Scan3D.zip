@@ -87,6 +87,8 @@ struct ModelView: UIViewRepresentable {
     @Binding var points: [SIMD3<Float>]
     var area: Float = 0                             // raio analisado em volta de cada toque
     var labels: [String: SIMD3<Float>] = [:]        // pontos de ligação, com o nome ao lado
+    var box: CutBox? = nil                          // caixa de recorte ou plano de corte
+    var view: ViewRequest? = nil                    // vista pedida pelo menu
     var onMark: ((SIMD3<Float>) -> Void)? = nil     // preenchido durante a marcação
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -105,12 +107,16 @@ struct ModelView: UIViewRepresentable {
 
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.parent = self
+        if view.scene !== model.scene { view.scene = model.scene }
+        context.coordinator.apply(self.view, to: view)
         context.coordinator.drawMarks(in: model.scene, view: view)
     }
 
     @MainActor final class Coordinator: NSObject {
         var parent: ModelView
         private let marks = SCNNode()
+        private var lastView: UUID?
+        private var lastCamera: SCNNode?
 
         init(_ parent: ModelView) { self.parent = parent }
 
@@ -158,9 +164,75 @@ struct ModelView: UIViewRepresentable {
             return best
         }
 
+        /// Posiciona a câmera sem perspectiva, para as linhas paralelas ficarem paralelas.
+        func apply(_ request: ViewRequest?, to view: SCNView) {
+            guard let request, request.id != lastView else { return }
+            lastView = request.id
+            let box = request.box
+            let axes = CutBox.axes(box.yaw)
+            let up = SIMD3<Float>(0, 1, 0)
+            let from: SIMD3<Float>
+            var head = up
+            switch request.kind {
+            case .isometric: from = simd_normalize(axes.x + axes.z + up)
+            case .top:
+                from = up
+                head = -axes.z
+            case .front: from = axes.z
+            case .side: from = axes.x
+            }
+            let size = max(0.1, simd_length(box.high - box.low))
+            let camera = SCNCamera()
+            camera.usesOrthographicProjection = true
+            camera.orthographicScale = Double(size * 0.55)
+            camera.automaticallyAdjustsZRange = true
+            let node = SCNNode()
+            node.camera = camera
+            node.simdPosition = box.center + from * size * 1.5
+            node.simdLook(at: box.center, up: head, localFront: SIMD3<Float>(0, 0, -1))
+            lastCamera?.removeFromParentNode()
+            view.scene?.rootNode.addChildNode(node)
+            lastCamera = node
+            view.pointOfView = node
+            let c = box.center
+            view.defaultCameraController.target = SCNVector3(c.x, c.y, c.z)
+        }
+
+        private func draw(_ box: CutBox) {
+            let size = box.high - box.low
+            let shape = SCNBox(width: CGFloat(size.x), height: CGFloat(size.y), length: CGFloat(size.z), chamferRadius: 0)
+            let glass = paint()
+            glass.transparency = 0.15
+            glass.isDoubleSided = true
+            shape.firstMaterial = glass
+            let node = SCNNode(geometry: shape)
+            node.name = "marca"
+            node.simdPosition = box.center
+            node.simdOrientation = simd_quatf(angle: box.yaw, axis: SIMD3<Float>(0, 1, 0))
+            node.renderingOrder = 98
+
+            let h = size / 2
+            let corners = (0..<8).map { i in
+                SCNVector3(i & 1 == 0 ? -h.x : h.x, i & 2 == 0 ? -h.y : h.y, i & 4 == 0 ? -h.z : h.z)
+            }
+            let pairs: [Int32] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3, 4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7]
+            let edges = SCNGeometry(sources: [SCNGeometrySource(vertices: corners)],
+                                    elements: [SCNGeometryElement(indices: pairs, primitiveType: .line)])
+            edges.firstMaterial = paint()
+            let frame = SCNNode(geometry: edges)
+            frame.name = "marca"
+            frame.renderingOrder = 99
+            node.addChildNode(frame)
+            marks.addChildNode(node)
+        }
+
         func drawMarks(in scene: SCNScene, view: SCNView) {
-            if marks.parent == nil { scene.rootNode.addChildNode(marks) }
+            if marks.parent !== scene.rootNode {
+                marks.removeFromParentNode()
+                scene.rootNode.addChildNode(marks)
+            }
             marks.childNodes.forEach { $0.removeFromParentNode() }
+            if let box = parent.box { draw(box) }
             let (low, high) = scene.rootNode.boundingBox
             let size = max(Float(high.x - low.x), Float(high.y - low.y), Float(high.z - low.z))
             let radius = CGFloat(max(0.001, size * 0.006))
@@ -228,4 +300,12 @@ struct ModelView: UIViewRepresentable {
             return material
         }
     }
+}
+
+/// Vista pronta. Cada pedido tem um id, para a câmera só mudar quando se toca no menu.
+struct ViewRequest {
+    enum Kind { case isometric, top, front, side }
+    let id = UUID()
+    let kind: Kind
+    let box: CutBox
 }

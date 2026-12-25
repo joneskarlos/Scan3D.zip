@@ -49,7 +49,7 @@ enum ScanStore {
         let items = (try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: nil)) ?? []
         return items
-            .filter { ["obj", "stl", "usdz", "ply", "dxf", "xyz", "txt"].contains($0.pathExtension.lowercased()) }
+            .filter { ["obj", "stl", "usdz", "ply", "dxf", "xyz", "txt", "pdf"].contains($0.pathExtension.lowercased()) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 

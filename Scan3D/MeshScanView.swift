@@ -12,6 +12,8 @@ struct MeshScanView: View {
     @State private var arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
     @State private var saving = false
     @State private var message: String?
+    @State private var coverage = CoverageView()
+    @State private var showCoverage = true
     @State private var started = false     // depois da primeira gravação a qualidade não muda
     @AppStorage("alcance") private var range = 5.0
     @AppStorage("qualidade") private var quality = Quality.fullHD
@@ -71,6 +73,7 @@ struct MeshScanView: View {
         }
         .onAppear(perform: begin)
         .onDisappear {
+            coverage.stop()
             arView.session.pause()
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -97,7 +100,16 @@ struct MeshScanView: View {
 
     private var controls: some View {
         VStack(spacing: 8) {
-            RangeSlider(range: $range)
+            HStack {
+                RangeSlider(range: $range)
+                Button {
+                    showCoverage.toggle()
+                    coverage.visible = showCoverage
+                } label: {
+                    Image(systemName: showCoverage ? "eye" : "eye.slash")
+                }
+                .accessibilityLabel("Mostrar o que já foi gravado")
+            }
             Picker("Qualidade", selection: $quality) {
                 ForEach(Quality.allCases) { Text($0.title).tag($0) }
             }
@@ -171,6 +183,7 @@ struct MeshScanView: View {
         }
         Button("Não reconheceu? Ligar por pontos depois") {
             recorder.reset()
+            coverage.reset()
             started = false
             run(map: nil)
         }
@@ -181,7 +194,7 @@ struct MeshScanView: View {
 
     private func begin() {
         guard supported else { return }
-        arView.debugOptions.insert(.showSceneUnderstanding)
+        coverage.start(arView, recorder)
         arView.session.delegateQueue = recorder.queue
         arView.session.delegate = recorder
         UIApplication.shared.isIdleTimerDisabled = true

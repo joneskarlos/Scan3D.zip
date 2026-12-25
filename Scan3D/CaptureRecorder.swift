@@ -220,6 +220,7 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
         if pointMode {
             if keyframes.isEmpty { keyframes = [key] }   // para a miniatura
             let minimum = UInt8(Prefs.minConfidence)
+            if !still || sights.isEmpty { addSight(key, range) }
             busy = true
             cloudQueue.async {
                 self.cloud.add(key, range: range, minimum: minimum)
@@ -231,12 +232,19 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
             keyframes.append(key)
             // Ao encher, descarta metade para continuar cobrindo o percurso todo.
             if keyframes.count > quality.maxPhotos { keyframes = CaptureRecorder.half(keyframes) }
-            sights.append(Sight(key, range: range))
-            if sights.count > 1_000 { sights = CaptureRecorder.half(sights) }
+            addSight(key, range)
             let value = photos
             DispatchQueue.main.async { self.count = value }
         }
     }
+
+    private func addSight(_ key: Keyframe, _ range: Float) {
+        sights.append(Sight(key, range: range))
+        if sights.count > 1_000 { sights = CaptureRecorder.half(sights) }
+    }
+
+    /// Vistas gravadas até agora, para mostrar a cobertura.
+    func sightList() -> [Sight] { queue.sync { sights } }
 
     private static func half<T>(_ list: [T]) -> [T] {
         list.enumerated().filter { $0.offset % 2 == 0 }.map { $0.element }
@@ -401,6 +409,7 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
         if frames.isEmpty { return }
         let vertices = mesh.vertices
         let normals = mesh.normals()
+        let gains = exposure(vertices, normals, frames)
         let total = vertices.count
         var colors = [SIMD3<UInt8>](repeating: SIMD3(150, 150, 150), count: total)
         var quality = [Float](repeating: 10, count: total)   // 10 = não visto
@@ -413,19 +422,37 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
                 for i in (part * block)..<min(total, (part + 1) * block) {
                     let p = vertices[i]
                     let n = normals[i]
+                    // As duas melhores fotos, para a troca de uma para outra ser gradual.
                     var best = Float.greatestFiniteMagnitude
+                    var second = Float.greatestFiniteMagnitude
                     var chosen = -1
+                    var other = -1
                     var spot = SIMD2<Float>(0, 0)
+                    var spare = SIMD2<Float>(0, 0)
                     for f in 0..<frames.count {
                         guard let hit = project(p, n, frames[f]) else { continue }
                         if hit.score < best {
+                            second = best
+                            other = chosen
+                            spare = spot
                             best = hit.score
                             chosen = f
                             spot = hit.spot
+                        } else if hit.score < second {
+                            second = hit.score
+                            other = f
+                            spare = hit.spot
                         }
                     }
                     if chosen >= 0 {
-                        out.value[i] = frames[chosen].smoothColor(spot.x, spot.y)
+                        var color = shade(frames[chosen].smoothColor(spot.x, spot.y), gains[chosen])
+                        // Meio a meio no empate; só a melhor quando a outra é 10% pior.
+                        let share = max(0, 0.5 - (second / best - 1) * 5)
+                        if other >= 0 && share > 0 {
+                            color = color * (1 - share) + shade(frames[other].smoothColor(spare.x, spare.y), gains[other]) * share
+                        }
+                        let c = simd_clamp(color, SIMD3<Float>(0, 0, 0), SIMD3<Float>(255, 255, 255))
+                        out.value[i] = SIMD3<UInt8>(UInt8(c.x), UInt8(c.y), UInt8(c.z))
                         notes.value[i] = min(best, 10)
                     }
                 }
@@ -434,6 +461,48 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
         }
         mesh.colors = colors
         mesh.quality = quality
+    }
+
+    private static func shade(_ c: SIMD3<UInt8>, _ gain: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z)) * gain
+    }
+
+    /// Correção de brilho e tom de cada foto, para o mesmo lugar ter a mesma cor em todas.
+    static func exposure(_ vertices: [SIMD3<Float>], _ normals: [SIMD3<Float>], _ frames: [Keyframe]) -> [SIMD3<Float>] {
+        var gain = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, 0), count: frames.count)   // em logaritmo
+        var seen: [[(frame: Int, color: SIMD3<Float>)]] = []
+        for i in stride(from: 0, to: vertices.count, by: max(1, vertices.count / 5_000)) {
+            var list: [(frame: Int, color: SIMD3<Float>)] = []
+            for f in frames.indices {
+                guard let hit = project(vertices[i], normals[i], frames[f]), hit.score < 8 else { continue }
+                let c = frames[f].smoothColor(hit.spot.x, hit.spot.y)
+                // Estourado ou preto não diz nada sobre a exposição.
+                if min(c.x, c.y, c.z) < 12 || max(c.x, c.y, c.z) > 245 { continue }
+                list.append((f, SIMD3<Float>(log(Float(c.x)), log(Float(c.y)), log(Float(c.z)))))
+            }
+            if list.count > 1 { seen.append(list) }
+        }
+        if seen.isEmpty { return gain.map { _ in SIMD3<Float>(1, 1, 1) } }
+        for _ in 0..<60 {
+            var sum = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, 0), count: frames.count)
+            var weight = [Float](repeating: 3, count: frames.count)   // puxa de leve para "sem correção"
+            for list in seen {
+                let mean = list.reduce(SIMD3<Float>(0, 0, 0)) { $0 + $1.color + gain[$1.frame] } / Float(list.count)
+                for item in list {
+                    let e = mean - item.color - gain[item.frame]
+                    // Reflexo e sombra que se move pesam pouco.
+                    let w = 1 / (1 + simd_length_squared(e) / 0.04)
+                    sum[item.frame] += (mean - item.color) * w
+                    weight[item.frame] += w
+                }
+            }
+            for f in frames.indices { gain[f] = sum[f] / weight[f] }
+        }
+        let middle = gain.reduce(SIMD3<Float>(0, 0, 0), +) / Float(frames.count)
+        return gain.map { g in
+            let v = simd_clamp(g - middle, SIMD3<Float>(-0.7, -0.7, -0.7), SIMD3<Float>(0.7, 0.7, 0.7))
+            return SIMD3<Float>(exp(v.x), exp(v.y), exp(v.z))
+        }
     }
 
     private static func project(_ p: SIMD3<Float>, _ n: SIMD3<Float>,

@@ -14,6 +14,19 @@ struct DetailView: View {
     @State private var converting = false
     @State private var notice: String?
     @State private var continuing = false
+    @State private var tool = Tool.none
+    @State private var whole: CutBox?                       // caixa que envolve tudo
+    @State private var from = SIMD3<Float>(0, 0, 0)         // recorte, em frações da caixa
+    @State private var to = SIMD3<Float>(1, 1, 1)
+    @State private var axis = 1
+    @State private var level: Float = 0.8                   // posição do corte 2D
+    @State private var opposite = false                     // frente e lado vistos por trás
+    @State private var turn = 0.0                           // giro extra, em graus
+    @State private var straight: Float = 0                  // giro achado pelas faces do modelo
+    @State private var request: ViewRequest?
+    @State private var edited = false
+
+    private enum Tool { case none, crop, section }
     @State private var marking = false
     @State private var marks: [String: SIMD3<Float>] = [:]
     @State private var number = 1
@@ -37,7 +50,8 @@ struct DetailView: View {
             ZStack(alignment: .top) {
                 if let model {
                     ModelView(model: model, measuring: measuring, points: $points,
-                              area: measuring ? Float(area) : 0, labels: marks, onMark: marking ? { (p: SIMD3<Float>) in mark(p) } : nil)
+                              area: measuring ? Float(area) : 0, labels: marks,
+                              box: shownBox, view: request, onMark: marking ? { (p: SIMD3<Float>) in mark(p) } : nil)
                 } else if loading {
                     ProgressView("Abrindo…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -47,31 +61,37 @@ struct DetailView: View {
             }
             if marking {
                 markingBar
+            } else if tool == .crop {
+                cropBar
+            } else if tool == .section {
+                sectionBar
             } else {
                 if measuring { areaBar }
+                tools
                 actions
             }
         }
         .onChange(of: points) { measure() }
         .onChange(of: area) { measure() }
+        .onChange(of: turn) { fitBox() }
         .navigationTitle(ScanStore.title(folder))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if model != nil && canJoin {
+            if model != nil && canJoin && tool == .none {
                 Button(marking ? "Pronto" : "Marcar") {
                     marking.toggle()
                     measuring = false
                     points = []
                 }
             }
-            if ScanStore.hasMap(folder) && !marking {
+            if ScanStore.hasMap(folder) && !marking && tool == .none {
                 Button("Continuar") { continuing = true }
             }
         }
         .fullScreenCover(isPresented: $continuing) {
             MeshScanView(pointMode: ScanStore.kind(folder) == "Nuvem", previous: folder)
         }
-        .alert("Nivelar piso", isPresented: Binding(
+        .alert("Edição", isPresented: Binding(
             get: { notice != nil },
             set: { if !$0 { notice = nil } })) {
             Button("OK", role: .cancel) {}
@@ -79,6 +99,161 @@ struct DetailView: View {
             Text(notice ?? "")
         }
         .task { await load() }
+    }
+
+    // MARK: - Vistas, recorte e corte 2D
+
+    private var shownBox: CutBox? {
+        guard let whole else { return nil }
+        switch tool {
+        case .none: return nil
+        case .crop: return whole.part(from: from, to: to)
+        case .section: return whole.slice(axis: axis, at: position(in: whole))
+        }
+    }
+
+    private func position(in box: CutBox) -> Float {
+        box.low[axis] + (box.high[axis] - box.low[axis]) * level
+    }
+
+    private func fitBox() {
+        guard let model else { return }
+        whole = CutBox(around: model.surface, yaw: straight + Float(turn) * .pi / 180)
+    }
+
+    private func look(_ kind: ViewRequest.Kind) {
+        if let whole { request = ViewRequest(kind: kind, box: whole) }
+    }
+
+    private func open(_ next: Tool) {
+        measuring = false
+        points = []
+        from = SIMD3<Float>(0, 0, 0)
+        to = SIMD3<Float>(1, 1, 1)
+        tool = next
+        look(.isometric)
+    }
+
+    private var tools: some View {
+        HStack {
+            Menu("Vista") {
+                Button("Isométrica") { look(.isometric) }
+                Button("De cima") { look(.top) }
+                Button("De frente") { look(.front) }
+                Button("De lado") { look(.side) }
+            }
+            if canJoin { Button("Recortar") { open(.crop) } }
+            Button("Vista 2D") { open(.section) }
+        }
+        .buttonStyle(.bordered)
+        .disabled(whole == nil || converting)
+    }
+
+    private var axisPicker: some View {
+        Picker("Eixo", selection: $axis) {
+            Text(tool == .crop ? "Largura" : "De lado").tag(0)
+            Text(tool == .crop ? "Altura" : "Planta").tag(1)
+            Text(tool == .crop ? "Fundo" : "De frente").tag(2)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var turnSlider: some View {
+        HStack {
+            Text(String(format: "Girar %.0f°", turn)).font(.caption.monospacedDigit()).frame(width: 80, alignment: .leading)
+            Slider(value: $turn, in: -45...45, step: 1)
+        }
+    }
+
+    private var cropBar: some View {
+        VStack(spacing: 6) {
+            axisPicker
+            HStack {
+                Text("Início").font(.caption).frame(width: 80, alignment: .leading)
+                Slider(value: Binding(get: { from[axis] }, set: { from[axis] = min($0, to[axis] - 0.01) }), in: 0...1)
+            }
+            HStack {
+                Text("Fim").font(.caption).frame(width: 80, alignment: .leading)
+                Slider(value: Binding(get: { to[axis] }, set: { to[axis] = max($0, from[axis] + 0.01) }), in: 0...1)
+            }
+            turnSlider
+            HStack {
+                Button("Manter dentro") { crop(keepInside: true) }
+                Button("Apagar dentro", role: .destructive) { crop(keepInside: false) }
+            }
+            .buttonStyle(.bordered)
+            HStack {
+                Button("Redefinir") { run { ScanEditor.reset($0) } }.disabled(!edited)
+                Button(converting ? "Gravando…" : "Pronto") { tool = .none }
+            }
+            .buttonStyle(.bordered)
+        }
+        .disabled(converting)
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+    }
+
+    private var sectionBar: some View {
+        VStack(spacing: 6) {
+            axisPicker
+            HStack {
+                Text(whole.map { text(position(in: $0) - $0.low[axis]) } ?? "")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 80, alignment: .leading)
+                Slider(value: $level, in: 0...1)
+            }
+            turnSlider
+            if axis != 1 { Toggle("Ver do lado oposto", isOn: $opposite).font(.caption) }
+            HStack {
+                Button(converting ? "Gerando…" : "Gerar DXF e PDF") { cutSection() }.buttonStyle(.borderedProminent)
+                Button("Pronto") { tool = .none }.buttonStyle(.bordered)
+            }
+        }
+        .disabled(converting)
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+    }
+
+    private func crop(keepInside: Bool) {
+        guard let box = shownBox else { return }
+        run { ScanEditor.crop($0, box: box, keepInside: keepInside) }
+    }
+
+    /// Faz a edição fora da tela e abre o modelo de novo.
+    private func run(_ work: @escaping @Sendable (URL) -> String?) {
+        converting = true
+        let target = folder
+        Task {
+            let problem = await Task.detached { work(target) }.value
+            if let problem {
+                notice = problem
+            } else {
+                from = SIMD3<Float>(0, 0, 0)
+                to = SIMD3<Float>(1, 1, 1)
+                await load()
+            }
+            converting = false
+        }
+    }
+
+    private func cutSection() {
+        guard let whole else { return }
+        converting = true
+        let target = folder
+        let side = axis
+        // Do lado oposto é a mesma conta com os eixos girados meia volta.
+        let back = opposite && side != 1
+        let yaw = whole.yaw + (back ? .pi : 0)
+        let place = position(in: whole) * (back ? -1 : 1)
+        let label = ["lado", "planta", "frente"][side] + (back ? "_oposto" : "")
+        Task {
+            let name = await Task.detached {
+                ScanEditor.section(target, yaw: yaw, axis: side, position: place, label: label)
+            }.value
+            files = ScanStore.models(in: target)
+            notice = name.map { "Pronto: \($0). Estão em Compartilhar." } ?? "Não há nada para mostrar a partir desse plano."
+            converting = false
+        }
     }
 
     private var canJoin: Bool { ["Ambiente", "Nuvem"].contains(ScanStore.kind(folder)) }
@@ -173,6 +348,7 @@ struct DetailView: View {
                         Button("DXF (mm)") { convert("dxf") }
                         Button("STL (mm)") { convert("stl") }
                         Button("OBJ (m)") { convert("obj") }
+                        Button("OBJ para Navisworks (cm)") { convert("navis") }
                     }
                     Button("XYZ para ReCap (m)") { convert("recap") }
                     if canJoin {
@@ -215,6 +391,13 @@ struct DetailView: View {
         let loaded = await Task.detached { ViewerModel(folder: target) }.value
         model = loaded
         loading = false
+        edited = ScanEditor.isEdited(folder)
+        if let loaded {
+            if whole == nil {
+                straight = await Task.detached { CutBox.mainYaw(loaded.surface) }.value
+            }
+            fitBox()
+        }
     }
 
     private func levelFloor() {
@@ -244,7 +427,7 @@ struct DetailView: View {
 }
 
 enum Converter {
-    static func convert(_ folder: URL, to format: String) {
+    static func source(_ folder: URL) -> MeshData? {
         let files = ScanStore.models(in: folder)
         var mesh = MeshData(plyAt: folder.appendingPathComponent("modelo.ply"))
             ?? MeshData(plyAt: folder.appendingPathComponent("nuvem.ply"))
@@ -252,12 +435,17 @@ enum Converter {
             ?? files.first(where: { $0.pathExtension.lowercased() == "obj" }) {
             mesh = MeshData(sceneAt: source)
         }
-        guard let mesh else { return }
+        return mesh
+    }
+
+    static func convert(_ folder: URL, to format: String) {
+        guard let mesh = source(folder) else { return }
         let name: String
         let data: Data
         switch format {
         case "dxf": name = "modelo_mm.dxf"; data = mesh.dxf()
         case "recap": name = "nuvem_recap_m.xyz"; data = mesh.xyz(meters: true)
+        case "navis": name = "modelo_navisworks_cm.obj"; data = mesh.obj(navisworks: true)
         case "stl": name = "modelo_mm.stl"; data = mesh.stl()
         default: name = "modelo.obj"; data = mesh.obj()
         }
