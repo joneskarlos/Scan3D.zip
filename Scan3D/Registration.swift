@@ -322,6 +322,24 @@ enum Registration {
         return flatNormal(xx: xx, xy: xy, xz: xz, yy: yy, yz: yz, zz: zz, limit: 0.12)
     }
 
+    /// Direção da superfície e quanto os pontos se afastam dela, em metros.
+    static func surface(_ points: [SIMD3<Float>]) -> (normal: SIMD3<Float>?, thickness: Float) {
+        if points.count < 6 { return (nil, 0.03) }
+        let center = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
+        var xx: Float = 0, xy: Float = 0, xz: Float = 0, yy: Float = 0, yz: Float = 0, zz: Float = 0
+        for p in points {
+            let d = p - center
+            xx += d.x * d.x; xy += d.x * d.y; xz += d.x * d.z
+            yy += d.y * d.y; yz += d.y * d.z; zz += d.z * d.z
+        }
+        guard let any = flatNormal(xx: xx, xy: xy, xz: xz, yy: yy, yz: yz, zz: zz, limit: 1) else { return (nil, 0.03) }
+        let square = points.reduce(Float(0)) { sum, p in
+            let e = simd_dot(p - center, any)
+            return sum + e * e
+        }
+        return (square / (xx + yy + zz) < 0.12 ? any : nil, (square / Float(points.count)).squareRoot())
+    }
+
     /// Menor direção da matriz de covariância; nil se a espessura passar de "limit" do total.
     static func flatNormal(xx: Float, xy: Float, xz: Float, yy: Float, yz: Float, zz: Float,
                            limit: Float) -> SIMD3<Float>? {

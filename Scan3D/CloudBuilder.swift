@@ -78,6 +78,7 @@ struct CloudBuilder {
         for cell in cells.values where cell.readings >= needed {
             data.vertices.append(cell.sum / cell.weight)
             data.colors.append(cell.color)
+            data.quality.append(cell.distance)
         }
         return data
     }
@@ -217,6 +218,7 @@ extension MeshData {
             if !used.insert(Registration.Grid.key(q, spacing)).inserted { continue }
             out.vertices.append(q)
             if !colors.isEmpty { out.colors.append(colors[i]) }
+            if !quality.isEmpty { out.quality.append(quality[i]) }
         }
         return out
     }

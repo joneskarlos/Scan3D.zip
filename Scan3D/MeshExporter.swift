@@ -5,6 +5,7 @@ import SceneKit
 struct MeshData {
     var vertices: [SIMD3<Float>] = []
     var colors: [SIMD3<UInt8>] = []   // vazio = sem cor
+    var quality: [Float] = []   // nota da captura, menor é melhor; vazio quando não se sabe
     var faces: [SIMD3<Int32>] = []
 
     init() {}

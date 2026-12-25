@@ -273,10 +273,12 @@ enum ScanSaver {
                 var visual = mesh.subdivided(maxFaces: quality.colorFaces, edge: quality.colorEdge)
                 CaptureRecorder.colorize(&visual, with: result.frames)
                 mesh.colors = Array(visual.colors.prefix(mesh.vertices.count))
+                mesh.quality = Array(visual.quality.prefix(mesh.vertices.count))
                 try visual.ply().write(to: ScanStore.visualFile(folder), options: .atomic)
             }
         }
         try write(mesh, in: folder, pointMode: pointMode)
+        ScanStore.save(quality: mesh.quality, in: folder)
         if !result.frames.isEmpty, let image = result.frames[result.frames.count / 2].image {
             ScanStore.saveThumbnail(image, in: folder)
         }

@@ -23,23 +23,25 @@ enum Joiner {
     }
 
     /// Lê as partes, junta, grava uma nova pasta e devolve o relatório das emendas.
-    static func join(_ folders: [URL]) throws -> String {
+    static func join(_ folders: [URL], rule: OverlapRule = .best, reach: Float = 0.06) throws -> String {
         guard let first = folders.first, folders.count > 1 else { throw JoinError(text: "Escolha 2 ou mais partes.") }
         let pointMode = ScanStore.kind(first) == "Nuvem"
         var parts: [Part] = []
         for folder in folders {
             let file = folder.appendingPathComponent(pointMode ? "nuvem.ply" : "modelo.ply")
-            guard let mesh = MeshData(plyAt: file), !mesh.vertices.isEmpty else {
+            guard var mesh = MeshData(plyAt: file), !mesh.vertices.isEmpty else {
                 throw JoinError(text: "Não consegui ler \(ScanStore.title(folder)).")
             }
+            mesh.quality = ScanStore.quality(folder, count: mesh.vertices.count)
             parts.append(Part(name: ScanStore.title(folder), mesh: mesh, info: ScanStore.info(folder),
                               visual: pointMode ? nil : MeshData(plyAt: ScanStore.visualFile(folder))))
         }
-        let result = try combine(parts, spacing: pointMode ? Float(Prefs.spacingMM) / 1000 : 0)
+        let result = try combine(parts, spacing: pointMode ? Float(Prefs.spacingMM) / 1000 : 0, rule: rule, reach: reach)
 
         let folder = try ScanStore.newFolder(prefix: pointMode ? "Nuvem" : "Ambiente")
         do {
             try ScanSaver.write(result.mesh, in: folder, pointMode: pointMode)
+            ScanStore.save(quality: result.mesh.quality, in: folder)
             if let visual = result.visual {
                 try visual.ply().write(to: ScanStore.visualFile(folder), options: .atomic)
             }
@@ -65,7 +67,8 @@ enum Joiner {
     }
 
     /// Só cálculo, sem arquivos. "spacing" > 0 elimina pontos repetidos na área comum.
-    static func combine(_ parts: [Part], spacing: Float) throws -> Result {
+    static func combine(_ parts: [Part], spacing: Float,
+                        rule: OverlapRule = .best, reach: Float = 0.06) throws -> Result {
         var transforms: [Int: simd_float4x4] = [0: matrix_identity_float4x4]
         var known = parts[0].info.targetPoints
         var placed = Registration.thin(parts[0].mesh.vertices, cell: 0.03)
@@ -129,29 +132,61 @@ enum Joiner {
             }
             placed = Registration.thin(placed + part.mesh.vertices.map { Registration.apply(final, $0) }, cell: 0.03)
         }
+        let placedParts = parts.enumerated().map { ($0.element, transforms[$0.offset] ?? matrix_identity_float4x4) }
+        let positions = placedParts.map { part, t in part.mesh.vertices.map { Registration.apply(t, $0) } }
+        let cleaner = OverlapCleaner(positions, quality: parts.map { $0.mesh.quality }, rule: rule, reach: reach)
+        let masks = positions.enumerated().map { cleaner.keep($0.element, of: $0.offset) }
+        lines += ["", "Área repetida: \(rule.title.lowercased())"]
+        if rule == .best && parts.contains(where: { $0.mesh.quality.isEmpty }) {
+            lines.append("  ATENÇÃO: há parte feita antes desta versão, sem a nota de qualidade.")
+            lines.append("  A escolha foi pela superfície mais lisa. Se não ficar bom, use \"Pela ordem\".")
+        }
+        if rule != .all {
+            for (part, mask) in zip(parts, masks) {
+                let gone = mask.filter { !$0 }.count
+                lines.append("  \(part.name): retirados \(Int((Float(gone) / Float(max(1, mask.count)) * 100).rounded()))%")
+            }
+        }
         lines += ["", "Os valores mostram o encaixe das partes, não a precisão da medida total.",
                   "Confira uma medida longa com a trena a laser."]
 
-        let placedParts = parts.enumerated().map { ($0.element, transforms[$0.offset] ?? matrix_identity_float4x4) }
         let visual = parts.contains { $0.visual != nil }
-            ? merge(placedParts.map { ($0.0.visual ?? $0.0.mesh, $0.1) }, spacing: 0) : nil
-        return Result(mesh: merge(placedParts.map { ($0.0.mesh, $0.1) }, spacing: spacing), visual: visual,
+            ? merge(placedParts.enumerated().map { i, part in
+                let mesh = part.0.visual ?? part.0.mesh
+                let points = mesh.vertices.map { Registration.apply(part.1, $0) }
+                return (mesh, points, cleaner.keep(points, of: i))
+            }, spacing: 0) : nil
+        let whole = parts.indices.map { (parts[$0].mesh, positions[$0], masks[$0]) }
+        return Result(mesh: merge(whole, spacing: spacing), visual: visual,
                       targets: known, report: lines.joined(separator: "\n") + "\n")
     }
 
-    private static func merge(_ meshes: [(MeshData, simd_float4x4)], spacing: Float) -> MeshData {
+    /// Une as partes já posicionadas. O que foi retirado sai com seus triângulos; na divisa
+    /// ficam os triângulos que ainda tocam um ponto mantido, para não abrir fresta.
+    private static func merge(_ parts: [(mesh: MeshData, points: [SIMD3<Float>], keep: [Bool])],
+                              spacing: Float) -> MeshData {
         var out = MeshData()
         var seen = Set<SIMD3<Int32>>()
-        for (mesh, t) in meshes {
-            let base = Int32(out.vertices.count)
-            for (k, v) in mesh.vertices.enumerated() {
-                let p = Registration.apply(t, v)
-                if spacing > 0 && !seen.insert(Registration.Grid.key(p, spacing)).inserted { continue }
-                out.vertices.append(p)
+        let rated = parts.allSatisfy { $0.mesh.quality.count == $0.points.count }
+        for (mesh, points, keep) in parts {
+            var needed = keep
+            var faces: [SIMD3<Int32>] = []
+            for f in mesh.faces where keep[Int(f.x)] || keep[Int(f.y)] || keep[Int(f.z)] {
+                faces.append(f)
+                needed[Int(f.x)] = true
+                needed[Int(f.y)] = true
+                needed[Int(f.z)] = true
+            }
+            var map = [Int32](repeating: -1, count: points.count)
+            for k in points.indices where needed[k] {
+                if spacing > 0 && !seen.insert(Registration.Grid.key(points[k], spacing)).inserted { continue }
+                map[k] = Int32(out.vertices.count)
+                out.vertices.append(points[k])
+                if rated { out.quality.append(mesh.quality[k]) }
                 out.colors.append(mesh.colors.isEmpty ? SIMD3<UInt8>(180, 180, 180) : mesh.colors[k])
             }
             if spacing <= 0 {
-                for f in mesh.faces { out.faces.append(SIMD3<Int32>(f.x + base, f.y + base, f.z + base)) }
+                for f in faces { out.faces.append(SIMD3<Int32>(map[Int(f.x)], map[Int(f.y)], map[Int(f.z)])) }
             }
         }
         return out

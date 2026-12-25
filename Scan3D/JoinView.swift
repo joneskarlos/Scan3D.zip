@@ -5,6 +5,8 @@ struct JoinView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scans: [URL] = []
     @State private var chosen: [URL] = []
+    @AppStorage("repetidos") private var rule = OverlapRule.best
+    @AppStorage("folgaRepetidos") private var reach = 0.06
     @State private var working = false
     @State private var report: String?
     @State private var problem: String?
@@ -76,6 +78,21 @@ struct JoinView: View {
             } footer: {
                 Text("Só dá para juntar partes do mesmo tipo: Ambiente com Ambiente, Nuvem com Nuvem.")
             }
+            Section {
+                Picker("Na área repetida", selection: $rule) {
+                    ForEach(OverlapRule.allCases) { Text($0.title).tag($0) }
+                }
+                if rule != .all {
+                    HStack {
+                        Text("Até \(Int((reach * 100).rounded())) cm")
+                            .monospacedDigit()
+                            .frame(width: 90, alignment: .leading)
+                        Slider(value: $reach, in: 0.02...0.15, step: 0.01)
+                    }
+                }
+            } footer: {
+                Text("Melhor vista: cada face vem da parte que a viu mais de frente e de perto. Pela ordem: vale a que você escolheu primeiro. Os centímetros são o maior afastamento para tratar as duas como a mesma superfície.")
+            }
             if let first = chosen.first, relatives(of: first).count > 1 {
                 Button("Selecionar todas as partes ligadas") { chosen = relatives(of: first) }
             }
@@ -102,9 +119,11 @@ struct JoinView: View {
     private func join() {
         working = true
         let folders = chosen
+        let option = rule
+        let gap = Float(reach)
         Task.detached(priority: .userInitiated) {
             do {
-                let text = try Joiner.join(folders)
+                let text = try Joiner.join(folders, rule: option, reach: gap)
                 await MainActor.run {
                     report = text
                     working = false

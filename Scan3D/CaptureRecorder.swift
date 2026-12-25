@@ -403,9 +403,12 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
         let normals = mesh.normals()
         let total = vertices.count
         var colors = [SIMD3<UInt8>](repeating: SIMD3(150, 150, 150), count: total)
+        var quality = [Float](repeating: 10, count: total)   // 10 = não visto
         let block = 8_192
         colors.withUnsafeMutableBufferPointer { output in
+            quality.withUnsafeMutableBufferPointer { rating in
             let out = UnsafeSendable(output)
+            let notes = UnsafeSendable(rating)
             DispatchQueue.concurrentPerform(iterations: (total + block - 1) / block) { part in
                 for i in (part * block)..<min(total, (part + 1) * block) {
                     let p = vertices[i]
@@ -421,11 +424,16 @@ final class CaptureRecorder: NSObject, ARSessionDelegate, ObservableObject {
                             spot = hit.spot
                         }
                     }
-                    if chosen >= 0 { out.value[i] = frames[chosen].smoothColor(spot.x, spot.y) }
+                    if chosen >= 0 {
+                        out.value[i] = frames[chosen].smoothColor(spot.x, spot.y)
+                        notes.value[i] = min(best, 10)
+                    }
                 }
+            }
             }
         }
         mesh.colors = colors
+        mesh.quality = quality
     }
 
     private static func project(_ p: SIMD3<Float>, _ n: SIMD3<Float>,

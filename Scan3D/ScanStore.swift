@@ -79,6 +79,21 @@ enum ScanStore {
     /// Malha dividida em triângulos menores, com cor nítida.
     static func visualFile(_ folder: URL) -> URL { folder.appendingPathComponent("visual_cor.ply") }
 
+    /// Nota de cada vértice (menor é melhor): distância da câmera, pior quando vista de lado.
+    private static func qualityFile(_ folder: URL) -> URL { folder.appendingPathComponent("qualidade.dat") }
+
+    static func save(quality: [Float], in folder: URL) {
+        if quality.isEmpty { return }
+        try? quality.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: qualityFile(folder), options: .atomic)
+    }
+
+    static func quality(_ folder: URL, count: Int) -> [Float] {
+        guard let data = try? Data(contentsOf: qualityFile(folder)), data.count == count * 4 else { return [] }
+        var values = [Float](repeating: 0, count: count)
+        _ = values.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+        return values
+    }
+
     /// Mapa do local, usado para continuar o escaneamento depois.
     static func mapFile(_ folder: URL) -> URL { folder.appendingPathComponent("local.mapa") }
     static func hasMap(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: mapFile(folder).path) }
