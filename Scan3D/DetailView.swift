@@ -9,7 +9,10 @@ struct DetailView: View {
     @State private var measuring = false
     @State private var points: [SIMD3<Float>] = []
     @State private var files: [URL] = []
+    @AppStorage("areaToque") private var area = 0.10
+    @State private var result: SurfaceMeasure?
     @State private var converting = false
+    @State private var notice: String?
     @State private var continuing = false
     @State private var marking = false
     @State private var marks: [String: SIMD3<Float>] = [:]
@@ -19,17 +22,22 @@ struct DetailView: View {
         self.folder = folder
     }
 
-    private var distance: String? {
-        guard points.count == 2 else { return nil }
-        return Prefs.length(simd_distance(points[0], points[1]), unit: unit)
+    private func measure() {
+        guard points.count == 2, let model else {
+            result = nil
+            return
+        }
+        result = SurfaceMeasure(from: points[0], to: points[1], in: model.surface, radius: Float(area))
     }
+
+    private func text(_ meters: Float) -> String { Prefs.length(meters, unit: unit) }
 
     var body: some View {
         VStack(spacing: 8) {
             ZStack(alignment: .top) {
                 if let model {
                     ModelView(model: model, measuring: measuring, points: $points,
-                              labels: marks, onMark: marking ? { (p: SIMD3<Float>) in mark(p) } : nil)
+                              area: measuring ? Float(area) : 0, labels: marks, onMark: marking ? { (p: SIMD3<Float>) in mark(p) } : nil)
                 } else if loading {
                     ProgressView("Abrindo…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -40,9 +48,12 @@ struct DetailView: View {
             if marking {
                 markingBar
             } else {
+                if measuring { areaBar }
                 actions
             }
         }
+        .onChange(of: points) { measure() }
+        .onChange(of: area) { measure() }
         .navigationTitle(ScanStore.title(folder))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -59,6 +70,13 @@ struct DetailView: View {
         }
         .fullScreenCover(isPresented: $continuing) {
             MeshScanView(pointMode: ScanStore.kind(folder) == "Nuvem", previous: folder)
+        }
+        .alert("Nivelar piso", isPresented: Binding(
+            get: { notice != nil },
+            set: { if !$0 { notice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(notice ?? "")
         }
         .task { await load() }
     }
@@ -94,6 +112,45 @@ struct DetailView: View {
         ScanStore.save(info, in: folder)
     }
 
+    /// Tamanho da área analisada: pequena para tubo e perfil, grande para chapa e parede.
+    private var areaBar: some View {
+        HStack {
+            Text("Área do toque: \(Int((area * 100).rounded())) cm")
+                .font(.callout.monospacedDigit())
+                .frame(width: 170, alignment: .leading)
+            Slider(value: $area, in: 0.03...0.30, step: 0.01)
+        }
+        .padding(.horizontal)
+    }
+
+    private func card(_ m: SurfaceMeasure) -> some View {
+        let title: String
+        switch m.kind {
+        case .faceToFace: title = "Face a face"
+        case .faceToObject: title = "Da face até o ponto mais próximo"
+        case .direct: title = "Direta, de um toque ao outro"
+        }
+        let uneven = m.kind != .direct && (m.high - m.low > max(0.03, m.value * 0.02) || (m.angle ?? 0) > 5)
+        return VStack(spacing: 2) {
+            Text(title).font(.caption)
+            Text(text(m.value)).font(.title2.bold())
+            if m.kind == .faceToFace {
+                Text("varia de \(text(m.low)) a \(text(m.high))").font(.caption)
+            }
+            Text("Direta \(text(m.direct)) · Horizontal \(text(m.horizontal)) · Vertical \(text(m.vertical))")
+                .font(.caption2)
+            if uneven {
+                Text("Superfície irregular ou torta: confira com a trena")
+                    .font(.caption.bold())
+                    .foregroundStyle(.orange)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
     private var actions: some View {
             HStack {
                 Button(measuring ? "Parar medição" : "Medir") {
@@ -118,6 +175,9 @@ struct DetailView: View {
                         Button("OBJ (m)") { convert("obj") }
                     }
                     Button("XYZ para ReCap (m)") { convert("recap") }
+                    if canJoin {
+                        Button("Nivelar piso (cria cópia)") { levelFloor() }
+                    }
                 }
                 .buttonStyle(.bordered)
                 .disabled(converting)
@@ -135,14 +195,10 @@ struct DetailView: View {
                     .padding(8)
                     .background(.regularMaterial, in: Capsule())
             }
-            if let distance {
-                Text(distance)
-                    .font(.title2.bold())
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
+            if let result {
+                card(result)
             } else if measuring {
-                Text(points.isEmpty ? "Toque no primeiro ponto" : "Toque no segundo ponto")
+                Text(points.isEmpty ? "Toque no primeiro objeto" : "Toque no segundo objeto")
                     .padding(8)
                     .background(.regularMaterial, in: Capsule())
             }
@@ -159,6 +215,18 @@ struct DetailView: View {
         let loaded = await Task.detached { ViewerModel(folder: target) }.value
         model = loaded
         loading = false
+    }
+
+    private func levelFloor() {
+        converting = true
+        let target = folder
+        Task.detached {
+            let text = FloorCopy.make(from: target)
+            await MainActor.run {
+                notice = text
+                converting = false
+            }
+        }
     }
 
     private func convert(_ format: String) {

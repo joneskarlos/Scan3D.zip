@@ -158,7 +158,7 @@ struct ScanRow: View {
                 Text(details(info)).font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 6) {
                     tag(ScanStore.kind(folder).uppercased())
-                    if let parts = info.parts { tag("\(parts) PARTES") }
+                    if let parts = info.parts, parts > 1 { tag("\(parts) PARTES") }
                     if let names = info.targets?.keys.sorted(), !names.isEmpty {
                         tag("PONTOS " + names.joined(separator: " "))
                     }

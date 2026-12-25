@@ -106,22 +106,42 @@ enum Registration {
             return normals[i]
         }
 
+        // Direção da superfície em cada ponto da parte que se move.
+        let own = Grid(moving, cell: search)
+        let facing = sample.map { p in planeNormal(own.neighbors(of: p, within: 0.09).map { moving[$0] }) }
+
+        /// Par mais próximo, só entre superfícies viradas para o mesmo lado.
+        func match(_ i: Int, _ t: simd_float4x4, _ reach: Float)
+            -> (q: SIMD3<Float>, f: SIMD3<Float>, n: SIMD3<Float>)? {
+            guard let m = facing[i] else { return nil }
+            let q = apply(t, sample[i])
+            guard let j = grid.nearest(to: q, within: reach), let n = normal(j) else { return nil }
+            let turned = simd_mul(t, SIMD4<Float>(m.x, m.y, m.z, 0))
+            if abs(simd_dot(SIMD3<Float>(turned.x, turned.y, turned.z), n)) < 0.9 { return nil }
+            return (q, fixed[j], n)
+        }
+
         func residuals(_ t: simd_float4x4, _ reach: Float) -> [Float] {
             var values: [Float] = []
-            for p in sample {
-                let q = apply(t, p)
-                guard let j = grid.nearest(to: q, within: reach), let n = normal(j) else { continue }
-                values.append(abs(simd_dot(q - fixed[j], n)))
+            for i in 0..<sample.count {
+                if let pair = match(i, t, reach) { values.append(abs(simd_dot(pair.q - pair.f, pair.n))) }
             }
             return values.sorted()
         }
 
-        let low = moving.reduce(moving[0]) { simd_min($0, $1) }
-        let high = moving.reduce(moving[0]) { simd_max($0, $1) }
+        // Caixa da área em comum, sem os extremos.
+        let shared = sample.filter { grid.nearest(to: $0, within: 0.10) != nil }
+        if shared.count < 300 { return none }
+        func edge(_ axis: Int, _ part: Float) -> Float {
+            let values = shared.map { $0[axis] }.sorted()
+            return values[Int(Float(values.count - 1) * part)]
+        }
+        let low = SIMD3<Float>(edge(0, 0.05), edge(1, 0.05), edge(2, 0.05))
+        let high = SIMD3<Float>(edge(0, 0.95), edge(1, 0.95), edge(2, 0.95))
         let corners = (0..<8).map { i in
             SIMD3<Float>(i & 1 == 0 ? low.x : high.x, i & 2 == 0 ? low.y : high.y, i & 4 == 0 ? low.z : high.z)
         }
-        let hold = 0.02
+        let hold = 0.01
 
         let start = residuals(identity, search)
         if start.count < 300 { return none }
@@ -130,11 +150,8 @@ enum Registration {
         for (reach, steps) in schedule {
             for _ in 0..<steps {
                 var pairs: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
-                for p in sample {
-                    let q = apply(total, p)
-                    if let j = grid.nearest(to: q, within: reach), let n = normal(j) {
-                        pairs.append((q, fixed[j], n))
-                    }
+                for i in 0..<sample.count {
+                    if let pair = match(i, total, reach) { pairs.append(pair) }
                 }
                 if pairs.count < 200 { return none }
                 let center = pairs.reduce(SIMD3<Float>(0, 0, 0)) { $0 + $1.0 } / Float(pairs.count)
@@ -150,7 +167,7 @@ enum Registration {
                         for b in 0..<6 { h[a * 6 + b] += w * j[a] * j[b] }
                     }
                 }
-                // Os cantos do escaneamento seguram a posição inicial. Pesam pouco onde a
+                // Os cantos da área em comum seguram a posição inicial. Pesam pouco onde a
                 // sobreposição define bem a posição e muito onde ela não define
                 // (ex.: só uma parede lisa, ou uma faixa estreita em comum).
                 let w = hold * Double(pairs.count) / Double(corners.count)
@@ -171,6 +188,11 @@ enum Registration {
                         }
                     }
                 }
+                // A gravidade já nivelou as duas partes: corrige só o giro em planta e a posição.
+                for axis in [0, 2] {
+                    g[axis] = 0
+                    h[axis * 6 + axis] += 1e9 * Double(pairs.count)
+                }
                 guard let x = cholesky(h, g) else { return none }
                 let r = rotation(SIMD3<Float>(Float(x[0]), Float(x[1]), Float(x[2])))
                 let t = SIMD3<Float>(Float(x[3]), Float(x[4]), Float(x[5]))
@@ -190,7 +212,7 @@ enum Registration {
         let shift = simd_distance(apply(total, middle), middle)
         let trace = total.columns.0.x + total.columns.1.y + total.columns.2.z
         let turn = acos(max(-1, min(1, (trace - 1) / 2)))
-        let good = shift < 0.20 && turn < 0.07 && after <= before && end.count >= start.count * 9 / 10
+        let good = shift < 0.20 && turn < 0.07 && after <= before + 0.001 && end.count >= start.count * 9 / 10
         return Refinement(transform: good ? total : identity, overlap: overlap, before: before,
                           after: good ? after : before, accepted: good)
     }

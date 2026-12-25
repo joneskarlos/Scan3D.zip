@@ -5,6 +5,7 @@ import SceneKit
 final class ViewerModel: @unchecked Sendable {
     let scene: SCNScene
     var cloud: [SIMD3<Float>] = []   // usado para medir nuvem de pontos
+    var surface: [SIMD3<Float>] = []   // pontos usados para medir entre objetos
     var summary = ""
 
     init?(folder: URL) {
@@ -14,9 +15,11 @@ final class ViewerModel: @unchecked Sendable {
         if let data = MeshData(plyAt: cloudFile), !data.vertices.isEmpty {
             scene = ViewerModel.build(data)
             cloud = data.vertices
+            surface = data.vertices
             summary = "\(data.vertices.count) pontos"
         } else if let data = detailed ?? MeshData(plyAt: meshFile), !data.faces.isEmpty {
             scene = ViewerModel.build(data)
+            surface = data.vertices
             summary = "\(data.vertices.count) vértices  \(data.faces.count) faces"
         } else {
             let files = ScanStore.models(in: folder)
@@ -24,6 +27,7 @@ final class ViewerModel: @unchecked Sendable {
                     ?? files.first(where: { $0.pathExtension.lowercased() == "obj" }),
                   let loaded = try? SCNScene(url: source) else { return nil }
             scene = loaded
+            surface = MeshData(sceneAt: source)?.vertices ?? []
             let info = ScanStore.info(folder)
             if let v = info.vertices, let f = info.faces { summary = "\(v) vértices  \(f) faces" }
         }
@@ -81,6 +85,7 @@ struct ModelView: UIViewRepresentable {
     let model: ViewerModel
     let measuring: Bool
     @Binding var points: [SIMD3<Float>]
+    var area: Float = 0                             // raio analisado em volta de cada toque
     var labels: [String: SIMD3<Float>] = [:]        // pontos de ligação, com o nome ao lado
     var onMark: ((SIMD3<Float>) -> Void)? = nil     // preenchido durante a marcação
 
@@ -167,6 +172,19 @@ struct ModelView: UIViewRepresentable {
                 node.simdPosition = p
                 node.renderingOrder = 100
                 marks.addChildNode(node)
+            }
+            if parent.area > 0 {
+                for p in parent.points {
+                    let ball = SCNSphere(radius: CGFloat(parent.area))
+                    let glass = paint()
+                    glass.transparency = 0.25
+                    ball.firstMaterial = glass
+                    let node = SCNNode(geometry: ball)
+                    node.name = "marca"
+                    node.simdPosition = p
+                    node.renderingOrder = 99
+                    marks.addChildNode(node)
+                }
             }
             for (name, p) in parent.labels {
                 let sphere = SCNSphere(radius: radius)
